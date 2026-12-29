@@ -1,0 +1,77 @@
+name: Build CopeShopLog
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build
+        run: |
+          git clone --depth 1 https://github.com/RusJJ/AndroidModLoader aml
+          mkdir jni
+          cp -r aml/mod jni/mod
+          cat > jni/main.cpp <<'CPP'
+          // Test module: logs every shop purchase. Changes nothing in the game.
+          // Build as arm64-v8a with RusJJ's AML mod template (needs mod/amlmod.h).
+          #include <mod/amlmod.h>
+          #include <stdint.h>
+          #include <stdio.h>
+
+          MYMOD(net.cope.shoplog, CopeShopLog, 1.0, Cope)
+
+          static const char* LOG_PATH =
+              "/sdcard/Android/data/com.rockstargames.gtasa/files/cope_shop.log";
+
+          static const char* (*GetNameTag)(uint32_t);
+          static uint8_t* Players;   // CWorld::Players
+
+          static int Money() { return *(int32_t*)(Players + 240); }
+
+          static void Log(const char* line)
+          {
+              FILE* f = fopen(LOG_PATH, "a");
+              if (!f) return;
+              fputs(line, f);
+              fclose(f);
+          }
+
+          DECL_HOOK(uintptr_t, ShopBuy, uint32_t key, int arg)
+          {
+              char tag[9] = {0};
+              snprintf(tag, sizeof(tag), "%.8s", GetNameTag(key));
+              int before = Money();
+              uintptr_t result = ShopBuy(key, arg);   // original charges once
+              char line[160];
+              snprintf(line, sizeof(line), "key=%u tag=%s arg=%d money %d -> %d\n",
+                       key, tag, arg, before, Money());
+              Log(line);
+              return result;
+          }
+
+          ON_MOD_LOAD()
+          {
+              void* gta = aml->GetLibHandle("libGTASA.so");
+              if (!gta) return;
+              GetNameTag = (const char* (*)(uint32_t))aml->GetSym(gta, "_ZN9CShopping10GetNameTagEj");
+              Players = (uint8_t*)aml->GetSym(gta, "_ZN6CWorld7PlayersE");
+              void* buy = (void*)aml->GetSym(gta, "_ZN9CShopping3BuyEji");
+              if (!GetNameTag || !Players || !buy) { Log("symbols missing\n"); return; }
+              HOOK(ShopBuy, buy);
+              Log("CopeShopLog loaded\n");
+          }
+          CPP
+          cat > jni/Android.mk <<'MK'
+          LOCAL_PATH := $(call my-dir)
+          include $(CLEAR_VARS)
+          LOCAL_MODULE := CopeShopLog
+          LOCAL_SRC_FILES := main.cpp $(patsubst $(LOCAL_PATH)/%,%,$(wildcard $(LOCAL_PATH)/mod/logger.cpp))
+          LOCAL_C_INCLUDES := $(LOCAL_PATH)
+          LOCAL_CPPFLAGS := -std=c++17
+          LOCAL_LDLIBS := -llog -ldl
+          include $(BUILD_SHARED_LIBRARY)
+          MK
+          "$ANDROID_NDK_LATEST_HOME/ndk-build" NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk APP_ABI=arm64-v8a APP_PLATFORM=android-21 APP_STL=c++_static
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libCopeShopLog
+          path: libs/arm64-v8a/libCopeShopLog.so
+          if-no-files-found: error
